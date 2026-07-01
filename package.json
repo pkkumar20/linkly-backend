@@ -20,6 +20,7 @@
     "http": "^0.0.1-security",
     "mongoose": "^8.16.4",
     "multer": "^2.0.2",
+    "nodemon": "^3.1.14",
     "socket.io": "^4.8.1",
     "streamifier": "^0.1.1"
   }

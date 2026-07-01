@@ -171,6 +171,7 @@ router.post("/forward", checkAuth, async (req, res) => {
 
         const { contactId, messageIds } = req.body;
 
+
         if (!contactId || !contactId.length || !messageIds || !messageIds.length) {
             return res.status(400).json({ success: false, message: "Missing contactId or messageIds" });
         }
@@ -189,26 +190,32 @@ router.post("/forward", checkAuth, async (req, res) => {
 
 
         // Fetch the updated messages to copy their content
-        const originalMessages = await Chat.find({ _id: { $in: validMessageIds } });
+        const fetchedMessages = await Chat.find({ _id: { $in: validMessageIds } });
 
-        // Sort originalMessages by time to maintain order
-        originalMessages.sort((a, b) => a.time - b.time);
+        // Preserve exact order of validMessageIds as requested by the user
+        const originalMessages = validMessageIds
+            .map(id => fetchedMessages.find(m => m._id.toString() === id.toString()))
+            .filter(Boolean);
+
         const contact = await Contact.findById(contactId);
         if (!contact)
             return res.status(404).json({ success: false, message: "Contact not found" });
-
-        const isChannel = contact.contactType === "channel";
-        const isGroup = contact.contactType === "group";
         const memberIds = contact.members.map((m) => m._id._id || m._id);
 
-        for (const originalMsg of originalMessages) {
-            // Keep the exact original forwardedFrom if it was already a forwarded message
+        await ensureContactInMembersContacts(contact, io);
+
+        // Pre-fetch receiver users once
+        const receiverUsers = await User.find({ _id: { $in: memberIds } });
+
+        const baseTime = Date.now();
+        let timeOffset = 0;
+
+        const docsToInsert = originalMessages.map((originalMsg) => {
             let fwdFromId = originalMsg.sender;
             if (originalMsg.ForwardedDetails && originalMsg.ForwardedDetails.isForwarded) {
                 fwdFromId = originalMsg.ForwardedDetails.forwardedFrom;
             }
-
-            const forward = await Chat.create({
+            const doc = {
                 sender: reqUser._id,
                 content: originalMsg.content,
                 chatType: originalMsg.chatType,
@@ -226,48 +233,54 @@ router.post("/forward", checkAuth, async (req, res) => {
                     forwardedMessage: originalMsg._id
                 },
                 locationDetails: originalMsg.locationDetails,
-                contactDetails: originalMsg.contactDetails
+                contactDetails: originalMsg.contactDetails,
+                time: new Date(baseTime + timeOffset)
+            };
+            timeOffset += 10;
+            return doc;
+        });
 
-            });
-            await Chat.findByIdAndUpdate(originalMsg._id, {
-                $set: { "isUsedTo.forward": true },
-                $addToSet: { "isUsedTo.forwardIds": forward._id }
-            });
+        // Batch insert created chats
+        const createdChats = await Chat.insertMany(docsToInsert);
 
-            // Update contact last message
-            contact.lastMessage = forward._id;
-            contact.lastMessageTime = forward.time;
-            await contact.save();
-            const receiverIds = memberIds.filter((id) => id.toString() !== reqUser._id.toString());
-            await ensureContactInMembersContacts(contact, io);
-            const updatedContact = await Contact.findByIdAndUpdate(contact._id, { $inc: { "members.$[m].unread": 1 } },
-                {
-                    arrayFilters: [{ "m._id": { $in: receiverIds } }],
-                    new: true,
-                }).populate(chanelPopulateConfig);
+        // Update original messages
+        const originalIds = originalMessages.map(m => m._id);
+        const createdIds = createdChats.map(c => c._id);
+        await Chat.updateMany(
+            { _id: { $in: originalIds } },
+            { $set: { "isUsedTo.forward": true }, $addToSet: { "isUsedTo.forwardIds": { $each: createdIds } } }
+        );
 
+        // Update contact last message & unread counts
+        const lastCreated = createdChats[createdChats.length - 1];
+        contact.lastMessage = lastCreated._id;
+        contact.lastMessageTime = lastCreated.time;
+        await contact.save();
 
-            const populatedForward = await Chat.findById(forward._id).populate(chatPopulateConfig);
-            forwardedMessages.push(populatedForward);
+        const receiverIds = memberIds.filter((id) => id.toString() !== reqUser._id.toString());
+        const updatedContact = await Contact.findByIdAndUpdate(
+            contact._id,
+            { $inc: { "members.$[m].unread": createdChats.length } },
+            { arrayFilters: [{ "m._id": { $in: receiverIds } }], new: true }
+        ).populate(chanelPopulateConfig);
 
-            // Broadcast back to sender
+        // Batch populate created chats
+        const populatedForwards = await Chat.populate(createdChats, chatPopulateConfig);
+
+        // Broadcast to sender and receivers
+        populatedForwards.forEach((populatedForward) => {
             io.to(reqUser.fireBaseId).emit("messageCreted", populatedForward, { id: contact._id });
-            // Broadcast to receivers
-            for (const receiverId of memberIds) {
-                const receiverUser = await User.findById(receiverId);
-                if (receiverUser) {
-                    io.to(receiverUser.fireBaseId).emit("contactUpdated", updatedContact);
-                    io.to(receiverUser.fireBaseId).emit("receiveMessage", populatedForward, { id: contact._id });
-                }
-            }
-        }
-        // Emit userUpdated for sender (per contact update)
-        io.to(reqUser.fireBaseId).emit("userUpdated", reqUser);
+            receiverUsers.forEach((receiverUser) => {
+                io.to(receiverUser.fireBaseId).emit("contactUpdated", updatedContact);
+                io.to(receiverUser.fireBaseId).emit("receiveMessage", populatedForward, { id: contact._id });
+            });
+        });
 
+        io.to(reqUser.fireBaseId).emit("userUpdated", reqUser);
 
         res.status(200).json({
             success: true,
-            messages: forwardedMessages
+            messages: populatedForwards
         });
     } catch (error) {
         console.error("Error creating forward:", error);
@@ -511,10 +524,13 @@ router.post("/forward-multiple-media", checkAuth, async (req, res) => {
             return res.status(400).json({ success: false, message: "Cannot forward a message that hasn't finished sending." });
         }
         // Fetch the updated messages to copy their content
-        const originalMessages = await Chat.find({ _id: { $in: validMessageIds } });
+        const fetchedMessages = await Chat.find({ _id: { $in: validMessageIds } });
 
-        // Sort originalMessages by time to maintain order
-        originalMessages.sort((a, b) => a.time - b.time);
+        // Preserve exact order of validMessageIds as requested by user
+        const originalMessages = validMessageIds
+            .map(id => fetchedMessages.find(m => m._id.toString() === id.toString()))
+            .filter(Boolean);
+
         const forwardedMessages = [];
         const contact = await Contact.findById(contactId);
         if (!contact)
@@ -523,6 +539,9 @@ router.post("/forward-multiple-media", checkAuth, async (req, res) => {
         const isChannel = contact.contactType === "channel";
         const isGroup = contact.contactType === "group";
         const memberIds = contact.members.map((m) => m._id._id || m._id);
+
+        const baseTime = Date.now();
+        let timeOffset = 0;
 
         for (const originalMsg of originalMessages) {
             // Keep the exact original forwardedFrom if it was already a forwarded message
@@ -548,8 +567,9 @@ router.post("/forward-multiple-media", checkAuth, async (req, res) => {
                     forwardedFrom: fwdFromId,
                     forwardedMessage: originalMsg._id
                 },
-
+                time: new Date(baseTime + timeOffset),
             });
+            timeOffset += 10;
             await Chat.findByIdAndUpdate(originalMsg._id, {
                 $set: { "isUsedTo.forward": true },
                 $addToSet: { "isUsedTo.forwardIds": forward._id }
@@ -595,8 +615,7 @@ router.post("/forward-multiple-media", checkAuth, async (req, res) => {
 });
 router.post("/forward-selected-media", checkAuth, async (req, res) => {
     try {
-
-        const { contactId, messageData, } = req.body;
+        const { contactId, messageData } = req.body;
 
         if (!contactId || !contactId.length || !messageData) {
             return res.status(400).json({ success: false, message: "Missing contactId or messageIds or other details" });
@@ -605,34 +624,39 @@ router.post("/forward-selected-media", checkAuth, async (req, res) => {
         const reqUser = await User.findOne({ fireBaseId: req.user.uid }).populate(userPopulateConfig);
         const io = req.app.get("io");
 
-
-        const validMessageIds = messageData.filter((msg) => mongoose.Types.ObjectId.isValid(msg._id));
+        const validMessageIds = messageData
+            .filter((msg) => mongoose.Types.ObjectId.isValid(msg._id))
+            .map((msg) => msg._id);
 
         if (validMessageIds.length === 0) {
             return res.status(400).json({ success: false, message: "Cannot forward a message that hasn't finished sending." });
         }
-        // Fetch the updated messages to copy their content
-        const originalMessages = await Chat.find({ _id: { $in: validMessageIds } });
 
-        // Sort originalMessages by time to maintain order
-        originalMessages.sort((a, b) => a.time - b.time);
-        const forwardedMessages = [];
+        // Fetch the updated messages to copy their content
+        const fetchedMessages = await Chat.find({ _id: { $in: validMessageIds } });
+
+        // Preserve exact order of validMessageIds as requested by user
+        const originalMessages = validMessageIds
+            .map(id => fetchedMessages.find(m => m._id.toString() === id.toString()))
+            .filter(Boolean);
+
         const contact = await Contact.findById(contactId);
         if (!contact)
             return res.status(404).json({ success: false, message: "Contact not found" });
         const memberIds = contact.members.map((m) => m._id._id || m._id);
 
+        const baseTime = Date.now();
+        let timeOffset = 0;
 
-        for (const originalMsg of originalMessages) {
-            // Keep the exact original forwardedFrom if it was already a forwarded message
+        // 1. Prepare chat documents for bulk insert
+        const newChatsToInsert = originalMessages.map((originalMsg) => {
             let fwdFromId = originalMsg.sender;
             if (originalMsg.ForwardedDetails && originalMsg.ForwardedDetails.isForwarded) {
                 fwdFromId = originalMsg.ForwardedDetails.forwardedFrom;
             }
             const msgData = messageData.find((msg) => msg._id.toString() === originalMsg._id.toString());
 
-
-            const forward = await Chat.create({
+            const chatDoc = {
                 sender: reqUser._id,
                 content: msgData.type,
                 chatType: msgData.type,
@@ -649,37 +673,72 @@ router.post("/forward-selected-media", checkAuth, async (req, res) => {
                     forwardedFrom: fwdFromId,
                     forwardedMessage: originalMsg._id
                 },
+                time: new Date(baseTime + timeOffset),
+            };
+            timeOffset += 10;
+            return chatDoc;
+        });
 
-            });
-            await Chat.findByIdAndUpdate(originalMsg._id, {
-                $set: { "isUsedTo.forward": true },
-                $addToSet: { "isUsedTo.forwardIds": forward._id }
-            });
+        // 2. Insert all new chats at once
+        const insertedChats = await Chat.insertMany(newChatsToInsert);
+        const insertedIds = insertedChats.map(c => c._id);
 
-            // Update contact last message
-            contact.lastMessage = forward._id;
-            contact.lastMessageTime = forward.time;
-            await contact.save();
-            const receiverIds = memberIds.filter((id) => id.toString() !== reqUser._id.toString());
-            await ensureContactInMembersContacts(contact, io);
-            const updatedContact = await Contact.findByIdAndUpdate(contact._id, { $inc: { "members.$[m].unread": 1 } },
-                {
-                    arrayFilters: [{ "m._id": { $in: receiverIds } }],
-                    new: true,
-                }).populate(chanelPopulateConfig);
+        // 3. Update original messages using bulkWrite
+        const bulkWriteOps = originalMessages.map((originalMsg, idx) => ({
+            updateOne: {
+                filter: { _id: originalMsg._id },
+                update: {
+                    $set: { "isUsedTo.forward": true },
+                    $addToSet: { "isUsedTo.forwardIds": insertedChats[idx]._id }
+                }
+            }
+        }));
+        if (bulkWriteOps.length > 0) {
+            await Chat.bulkWrite(bulkWriteOps);
+        }
 
+        // 4. Update contact (last message and unread counts) ONCE
+        const lastForward = insertedChats[insertedChats.length - 1];
+        const receiverIds = memberIds.filter((id) => id.toString() !== reqUser._id.toString());
+        
+        await ensureContactInMembersContacts(contact, io);
+        
+        const updatedContact = await Contact.findByIdAndUpdate(
+            contact._id, 
+            { 
+                $inc: { "members.$[m].unread": insertedChats.length },
+                $set: { lastMessage: lastForward._id, lastMessageTime: lastForward.time }
+            },
+            {
+                arrayFilters: [{ "m._id": { $in: receiverIds } }],
+                new: true,
+            }
+        ).populate(chanelPopulateConfig);
 
-            const populatedForward = await Chat.findById(forward._id).populate(chatPopulateConfig);
-            forwardedMessages.push(populatedForward);
-            // Broadcast back to sender
+        // 5. Populate all forwarded messages at once
+        const populatedForwards = await Chat.find({ _id: { $in: insertedIds } }).populate(chatPopulateConfig);
+        populatedForwards.sort((a, b) => new Date(a.time) - new Date(b.time));
+
+        // 6. Fetch all receiver Users at once for socket broadcasting
+        const allUsers = await User.find({ _id: { $in: memberIds } });
+        const userMap = {};
+        allUsers.forEach(u => userMap[u._id.toString()] = u);
+
+        // 7. Broadcast via sockets
+        for (const populatedForward of populatedForwards) {
             io.to(reqUser.fireBaseId).emit("messageCreted", populatedForward, { id: contact._id });
-            // Broadcast to receivers
             for (const receiverId of memberIds) {
-                const receiverUser = await User.findById(receiverId);
+                const receiverUser = userMap[receiverId.toString()];
                 if (receiverUser) {
-                    io.to(receiverUser.fireBaseId).emit("contactUpdated", updatedContact);
                     io.to(receiverUser.fireBaseId).emit("receiveMessage", populatedForward, { id: contact._id });
                 }
+            }
+        }
+        
+        for (const receiverId of memberIds) {
+            const receiverUser = userMap[receiverId.toString()];
+            if (receiverUser) {
+                io.to(receiverUser.fireBaseId).emit("contactUpdated", updatedContact);
             }
         }
 
@@ -687,7 +746,7 @@ router.post("/forward-selected-media", checkAuth, async (req, res) => {
 
         res.status(200).json({
             success: true,
-            // message: forwardedMessages
+            message: populatedForwards
         });
     } catch (error) {
         console.error("Error creating forward:", error);
@@ -788,7 +847,7 @@ router.post("/send-text", checkAuth, upload.none(), async (req, res) => {
     }
 });
 router.post("/send-location", checkAuth, upload.none(), async (req, res) => {
-    console.log(req.body);
+
 
     try {
         const { contactId, location } = req.body;
@@ -877,7 +936,7 @@ router.post('/send-qr-image', checkAuth, upload.array('images'), uploadChatImage
     try {
 
         const { contactIds, images } = req.body;
-        console.log(images);
+
         if (!contactIds) {
             return res.status(400).json({ success: false, message: "contactIds is required" });
         }
@@ -989,10 +1048,13 @@ router.post("/delete", checkAuth, upload.none(), async (req, res) => {
             return res.status(400).json({ success: false, message: "Cannot delete a message that hasn't finished sending." });
         }
 
-        const contactDoc = await Contact.findById(contactId);
-        if (!contactDoc) return res.status(404).json({ success: false, message: "Contact not found" });
+        const [contactDoc, messageToDelete, reqUser] = await Promise.all([
+            Contact.findById(contactId),
+            Chat.findById(chatId),
+            User.findOne({ fireBaseId: req.user.uid }).select("fireBaseId")
+        ]);
 
-        const messageToDelete = await Chat.findById(chatId);
+        if (!contactDoc) return res.status(404).json({ success: false, message: "Contact not found" });
         if (!messageToDelete) return res.status(404).json({ success: false, message: "Message not found" });
         const type = messageToDelete.chatType;
 
@@ -1007,71 +1069,51 @@ router.post("/delete", checkAuth, upload.none(), async (req, res) => {
         contactDoc.lastMessageTime = latestChat ? latestChat.time : null;
         await contactDoc.save();
 
-        // ── 4. Broadcast updated message list to all members ──
         const messages = await Chat.find({
             forContact: contactId,
             isDeleted: { $ne: true }
         }).populate(chatPopulateConfig);
 
         const io = req.app.get("io");
-        const reqUser = await User.findOne({ fireBaseId: req.user.uid });
-        const memberIds = contactDoc.members.map((m) => m._id);
-        const memberUsers = await User.find({ _id: { $in: memberIds } }).populate(userPopulateConfig);
+        const memberUsers = await User.find({ _id: { $in: contactDoc.members } }).select("fireBaseId");
 
         for (const memberUser of memberUsers) {
-            io.to(memberUser.fireBaseId).emit("userUpdated", memberUser);
             io.to(memberUser.fireBaseId).emit("messageUpdated", messages, { id: contactDoc._id });
         }
-        // Also emit directly to requester (in case they're not in the members query)
-        io.to(reqUser.fireBaseId).emit("messageUpdated", messages, { id: contactDoc._id })
-
-
-        if (type === "image") {
-            const images = messageToDelete.images;
-            const imagesIds = images.map((image) => ({ _id: image._id, public_id: image.cloudinaryPublicId }));
-            for (const imageId of imagesIds) {
-                const isImageUsed = await Chat.findOne({ "images._id": imageId._id });
-
-                if (!isImageUsed) {
-                    await cloudinary.uploader.destroy(imageId.public_id, {
-                        resource_type: "image"
-                    });
-                } else {
-                    console.log("Image is used");
-
-                }
-            }
+        if (reqUser) {
+            io.to(reqUser.fireBaseId).emit("messageUpdated", messages, { id: contactDoc._id });
         }
-        if (type === "video") {
-            const videos = messageToDelete.videos;
-            const videosIds = videos.map((video) => ({ _id: video._id, public_id: video.cloudinaryPublicId }));
 
-            for (const videoId of videosIds) {
-                const isVideoUsed = await Chat.findOne({ "videos._id": videoId._id });
-                if (!isVideoUsed) {
-                    await cloudinary.uploader.destroy(videoId.public_id, {
-                        resource_type: "video"
-                    });
-                }
-            }
-        }
-        if (type === "document") {
-            const documents = messageToDelete.documents;
-            const documentsIds = documents.map((document) => ({ _id: document._id, public_id: document.cloudinaryPublicId }));
-            for (const documentId of documentsIds) {
-                const isDocumentUsed = await Chat.findOne({ "documents._id": documentId._id });
-                if (!isDocumentUsed) {
-                    await cloudinary.uploader.destroy(documentId.public_id, {
-                        resource_type: "raw"
-                    });
-
-                } else {
-                    console.log("document is used");
-
-                }
-            }
-        }
         res.status(200).json({ success: true });
+
+        (async () => {
+            try {
+                if (type === "image" && messageToDelete.images) {
+                    for (const image of messageToDelete.images) {
+                        const isImageUsed = await Chat.findOne({ "images._id": image._id });
+                        if (!isImageUsed && image.cloudinaryPublicId) {
+                            await cloudinary.uploader.destroy(image.cloudinaryPublicId, { resource_type: "image" });
+                        }
+                    }
+                } else if (type === "video" && messageToDelete.videos) {
+                    for (const video of messageToDelete.videos) {
+                        const isVideoUsed = await Chat.findOne({ "videos._id": video._id });
+                        if (!isVideoUsed && video.cloudinaryPublicId) {
+                            await cloudinary.uploader.destroy(video.cloudinaryPublicId, { resource_type: "video" });
+                        }
+                    }
+                } else if (type === "document" && messageToDelete.documents) {
+                    for (const doc of messageToDelete.documents) {
+                        const isDocUsed = await Chat.findOne({ "documents._id": doc._id });
+                        if (!isDocUsed && doc.cloudinaryPublicId) {
+                            await cloudinary.uploader.destroy(doc.cloudinaryPublicId, { resource_type: "raw" });
+                        }
+                    }
+                }
+            } catch (err) {
+                console.error("Background Cloudinary cleanup error:", err);
+            }
+        })();
     } catch (error) {
         console.error("Error deleting message:", error);
         res.status(500).json({ success: false, message: "Internal server error" });
@@ -1229,7 +1271,7 @@ router.post(
     "/delete-selected-media",
     checkAuth,
     async (req, res) => {
-        console.log(req.body);
+
         try {
             const { contactId, messageData } = req.body;
             const validMessageIds = messageData.filter((msg) => mongoose.Types.ObjectId.isValid(msg.msg._id));
@@ -1316,7 +1358,7 @@ router.post(
                             await cloudinary.uploader.destroy(publicId, { resource_type: resourceType });
                         }
                     } else {
-                        console.log(`${type} is used elsewhere, skipping Cloudinary deletion.`);
+
                     }
                 }
             }
@@ -1337,7 +1379,7 @@ router.post(
     uploadChatImages,
     async (req, res) => {
         try {
-            console.log(req.body);
+
 
             const { contactId, caption } = req.body;
             const contact = await Contact.findById(contactId);
@@ -1546,31 +1588,32 @@ router.post(
     "/delete-one",
     checkAuth,
     async (req, res) => {
-        console.log(req.body);
         try {
             const { messageId, contactId, fileId, type } = req.body;
-            console.log(req.body);
 
-            const validMessageIds = mongoose.Types.ObjectId.isValid(messageId);
-
-            if (!validMessageIds) {
+            if (!mongoose.Types.ObjectId.isValid(messageId)) {
                 return res.status(400).json({ success: false, message: "Cannot delete a message that hasn't finished sending." });
             }
-            const message = await Chat.findById(messageId);
-            if (!message) return res.status(404).json({ success: false, message: "Message not found" });
 
-            const reqUser = await User.findOne({ fireBaseId: req.user.uid });
-            const contactDoc = await Contact.findById(contactId);
-            const memberIds = contactDoc.members.map((m) => m._id);
-            const memberUsers = await User.find({ _id: { $in: memberIds } }).populate(userPopulateConfig);
-            const isInMessege = message[type].some((file) => file._id.toString() === fileId.toString());
+            const [message, reqUser, contactDoc] = await Promise.all([
+                Chat.findById(messageId),
+                User.findOne({ fireBaseId: req.user.uid }).select("fireBaseId"),
+                Contact.findById(contactId)
+            ]);
+
+            if (!message) return res.status(404).json({ success: false, message: "Message not found" });
+            if (!contactDoc) return res.status(404).json({ success: false, message: "Contact not found" });
+
+            const isInMessege = message[type]?.some((file) => file._id.toString() === fileId.toString());
             if (!isInMessege) return res.status(200).json({ success: true, message: "File not found" });
+
             const io = req.app.get("io");
             const isLast = message[type].length === 1;
-            if (isLast) {
-                const type = message.chatType;
+            const memberUsers = await User.find({ _id: { $in: contactDoc.members } }).select("fireBaseId");
 
+            if (isLast) {
                 await Chat.findByIdAndDelete(message._id);
+
                 const latestChat = await Chat.findOne({
                     forContact: contactId,
                     isDeleted: { $ne: true }
@@ -1580,117 +1623,70 @@ router.post(
                 contactDoc.lastMessageTime = latestChat ? latestChat.time : null;
                 await contactDoc.save();
 
-                // ── 4. Broadcast updated message list to all members ──
                 const messages = await Chat.find({
                     forContact: contactId,
                     isDeleted: { $ne: true }
                 }).populate(chatPopulateConfig);
 
-
+                if (reqUser) {
+                    io.to(reqUser.fireBaseId).emit("messageUpdated", messages, { id: contactDoc._id });
+                }
                 for (const memberUser of memberUsers) {
-                    io.to(memberUser.fireBaseId).emit("userUpdated", memberUser);
                     io.to(memberUser.fireBaseId).emit("messageUpdated", messages, { id: contactDoc._id });
                 }
-                // Also emit directly to requester (in case they're not in the members query)
-                io.to(reqUser.fireBaseId).emit("messageUpdated", messages, { id: contactDoc._id });
 
+                res.status(200).json({ success: true });
 
-                if (type === "image") {
-                    const images = message.images;
-                    const imagesIds = images.map((image) => ({ _id: image._id, public_id: image.cloudinaryPublicId }));
-                    for (const imageId of imagesIds) {
-                        const isImageUsed = await Chat.findOne({ "images._id": imageId._id });
-
-                        if (!isImageUsed) {
-                            await cloudinary.uploader.destroy(imageId.public_id, {
-                                resource_type: "image"
-                            });
-                        } else {
-                            console.log("Image is used");
-
+                (async () => {
+                    try {
+                        const mediaItems = message[type] || [];
+                        const resType = type === "image" ? "image" : type === "video" ? "video" : "raw";
+                        for (const item of mediaItems) {
+                            const pubId = item.cloudinaryPublicId || item.public_id;
+                            if (pubId) {
+                                const isUsed = await Chat.findOne({ [`${type}s._id`]: item._id });
+                                if (!isUsed) {
+                                    await cloudinary.uploader.destroy(pubId, { resource_type: resType });
+                                }
+                            }
                         }
+                    } catch (err) {
+                        console.error("Background Cloudinary cleanup error:", err);
                     }
-                }
-                if (type === "video") {
-                    const videos = message.videos;
-                    const videosIds = videos.map((video) => ({ _id: video._id, public_id: video.cloudinaryPublicId }));
+                })();
+            } else {
+                const upMessege = await Chat.findByIdAndUpdate(message._id, { $pull: { [type]: { _id: fileId } } }, { new: true }).populate(chatPopulateConfig);
 
-                    for (const videoId of videosIds) {
-                        const isVideoUsed = await Chat.findOne({ "videos._id": videoId._id });
-                        if (!isVideoUsed) {
-                            await cloudinary.uploader.destroy(videoId.public_id, {
-                                resource_type: "video"
-                            });
+                if (reqUser) {
+                    io.to(reqUser.fireBaseId).emit("messageUp", upMessege, { id: contactDoc._id });
+                }
+                for (const memberUser of memberUsers) {
+                    io.to(memberUser.fireBaseId).emit("messageUp", upMessege, { id: contactDoc._id });
+                }
+
+                res.status(200).json({ success: true, message: "Deleted Sucessfully" });
+
+                (async () => {
+                    try {
+                        const mediaType = message.chatType;
+                        const itemData = message[type]?.find((item) => item._id.toString() === fileId.toString());
+                        if (itemData) {
+                            const pubId = itemData.cloudinaryPublicId || itemData.public_id;
+                            const resType = mediaType === "image" ? "image" : mediaType === "video" ? "video" : "raw";
+                            if (pubId) {
+                                const isUsed = await Chat.findOne({ [`${type}s._id`]: itemData._id });
+                                if (!isUsed) {
+                                    await cloudinary.uploader.destroy(pubId, { resource_type: resType });
+                                }
+                            }
                         }
+                    } catch (err) {
+                        console.error("Background Cloudinary cleanup error:", err);
                     }
-                }
-                if (type === "document") {
-                    const documents = message.documents;
-                    const documentsIds = documents.map((document) => ({ _id: document._id, public_id: document.cloudinaryPublicId }));
-                    for (const documentId of documentsIds) {
-                        const isDocumentUsed = await Chat.findOne({ "documents._id": documentId._id });
-                        if (!isDocumentUsed) {
-                            await cloudinary.uploader.destroy(documentId.public_id, {
-                                resource_type: "raw"
-                            });
-
-                        } else {
-                            console.log("document is used");
-
-                        }
-                    }
-                }
-                return res.status(200).json({ success: true });
+                })();
             }
-            const mediaType = message.chatType;
-            const upMessege = await Chat.findByIdAndUpdate(message._id, { $pull: { [type]: { _id: fileId } } }, { new: true }).populate(chatPopulateConfig);
-            io.to(reqUser.fireBaseId).emit("messageUp", upMessege, { id: contactDoc._id });
-            for (const memberUser of memberUsers) {
-                io.to(memberUser.fireBaseId).emit("messageUp", upMessege, { id: contactDoc._id });
-            }
-            if (mediaType === "image") {
-                const imageData = message.images.find((image) => image._id.toString() === fileId.toString());
-
-                const isImageUsed = await Chat.findOne({ "images._id": imageData._id });
-
-                if (!isImageUsed) {
-                    await cloudinary.uploader.destroy(imageData.cloudinaryPublicId, {
-                        resource_type: "image"
-                    });
-                } else {
-                    console.log("Image is used");
-
-                }
-
-            }
-            if (mediaType === "video") {
-                const videoData = message.videos.find((video) => video._id.toString() === fileId.toString());
-
-
-                const isVideoUsed = await Chat.findOne({ "videos._id": videoData._id });
-                if (!isVideoUsed) {
-                    await cloudinary.uploader.destroy(videoData.public_id, {
-                        resource_type: "video"
-                    });
-                }
-            }
-            if (type === "document") {
-                const documentData = message.documents.find((document) => document._id.toString() === fileId.toString());
-                const isDocumentUsed = await Chat.findOne({ "documents._id": documentData._id });
-                if (!isDocumentUsed) {
-                    await cloudinary.uploader.destroy(documentData.public_id, {
-                        resource_type: "raw"
-                    });
-
-                } else {
-                    console.log("document is used");
-
-
-                }
-            }
-            res.status(200).json({ success: true, message: "Deleted Sucessfully" });
         } catch (error) {
-            console.error("Error sending documents:", error);
+            console.error("Error deleting single item:", error);
             res.status(500).json({ success: false, error: error.message });
         }
     }

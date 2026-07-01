@@ -9,8 +9,8 @@ cloudinary.config({
 });
 const upload = multer();
 const uploadImage = async (req, res, next) => {
-  console.log(req.file !== undefined);
-  console.log(req.file);
+  
+  
 
   if (req.file !== undefined) {
     try {

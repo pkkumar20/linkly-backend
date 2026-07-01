@@ -62,16 +62,11 @@ admin.initializeApp({
 });
 const upload = multer();
 mongoose
-  .connect(process.env.MONGO_URI || "mongodb://127.0.0.1:27017/linkly")
-  .then(() => console.log("Connected!"))
+  .connect(process.env.MONGO_URI)
+  .then(() => console.log("mongodb connected"))
   .catch((err) => console.log(err));
 app.get("/", checkAuth, (req, res) => {
-  console.log({
-    message: "Access granted ✅",
-    uid: req.user.uid,
-    email: req.user.email || "No email",
-    phone: req.user.phone_number || "No phone",
-  });
+
   res.send({
     message: "Access granted ✅",
     uid: req.user.uid,
@@ -136,8 +131,8 @@ io.use(async (socket, next) => {
 
 io.on("connection", async (socket) => {
   try {
-    console.log("New client connected", socket.id);
-    console.log(onlineUsers);
+
+
     const userId = socket.handshake.auth.user.uid;
     const user = await User.findOne({ fireBaseId: userId });
 
@@ -186,54 +181,36 @@ io.on("connection", async (socket) => {
 
     socket.on("addIdToSeenBy", async (data) => {
       try {
+        if (!data?.chatId || !mongoose.Types.ObjectId.isValid(data.chatId)) {
+          return;
+        }
         const Chat = await chat
           .findByIdAndUpdate(
             data.chatId,
             { $addToSet: { seenBy: data.userId } }, // addToSet avoids duplicates
             { new: true },
           )
-          .populate([
-            {
-              path: "sender",
-              select: "_id profile", // space‑separated fields
-            },
-            {
-              path: "systemMessage.memberId", // Populate memberId ref
-              select: "name lastName username profile fireBaseId",
-            },
-            {
-              path: "systemMessage.creatorId", // Populate adderId/creatorId ref
-              select: "name lastName username profile fireBaseId",
-            },
-            {
-              path: "ForwardedDetails.forwardedFrom",
-              select: "name lastName username profile fireBaseId",
-            },
-            {
-              path: "replyDetails.repliedMessage",
+          .populate(
+            chatPopulateConfig);
 
-            },
-            {
-              path: "reactions.user",
-              select: "name lastName profile fireBaseId",
-            }
-          ]);
+        if (!Chat) return;
 
         const chatSender = await User.findById(Chat.sender);
-
-        io.to(chatSender.fireBaseId).emit("messageUp", Chat, {
-          id: Chat.forContact,
-        });
+        if (chatSender?.fireBaseId) {
+          io.to(chatSender.fireBaseId).emit("messageUp", Chat, {
+            id: Chat.forContact,
+          });
+        }
       } catch (error) {
         console.log(error);
       }
     });
     socket.on("removeUnread", async (data) => {
-      console.log("removeUnread", data);
+
 
       try {
         const memberId = new mongoose.Types.ObjectId(data.memberId);
-        const updatedContact = await contact.findByIdAndUpdate(data.cntId, {
+        await contact.findByIdAndUpdate(data.cntId, {
           $set: {
             "members.$[elem].unread": 0,
           },
@@ -249,7 +226,7 @@ io.on("connection", async (socket) => {
       }
     });
     socket.on("markAllAsRead", async (data) => {
-      console.log("markAllAsRead", data);
+
 
       try {
         const memberId = new mongoose.Types.ObjectId(data.memberId);
@@ -300,31 +277,8 @@ io.on("connection", async (socket) => {
           // Emit all updated messages using messageUp
           if (unreadChats.length > 0) {
             const unreadIds = unreadChats.map(c => c._id);
-            const populatedChats = await chat.find({ _id: { $in: unreadIds } }).populate([
-              {
-                path: "sender",
-                select: "_id profile",
-              },
-              {
-                path: "systemMessage.memberId",
-                select: "name lastName username profile fireBaseId",
-              },
-              {
-                path: "systemMessage.creatorId",
-                select: "name lastName username profile fireBaseId",
-              },
-              {
-                path: "ForwardedDetails.forwardedFrom",
-                select: "name lastName username profile fireBaseId",
-              },
-              {
-                path: "replyDetails.repliedMessage",
-              },
-              {
-                path: "reactions.user",
-                select: "name lastName profile fireBaseId",
-              }
-            ]);
+            const populatedChats = await chat.find({ _id: { $in: unreadIds } }).populate(
+              chatPopulateConfig);
 
             const memberFirebaseIds = upContact.members
               .filter((m) => m._id && m._id.fireBaseId)
@@ -431,7 +385,7 @@ io.on("connection", async (socket) => {
     });
     socket.on("disconnect", async () => {
       try {
-        console.log("Client disconnected", socket.id);
+
         onlineUsers.delete(userId);
         user.lastSeen = Date.now();
         user.isOnline = false;
@@ -491,7 +445,7 @@ app.get("/1", async (req, res) => {
 
 app.get("/isProfileSeted", checkAuth, async (req, res) => {
   try {
-    console.log("getted isProfileSeted");
+
 
     const uid = req.user.uid;
     let user = await User.findOne({ fireBaseId: uid }).populate(
@@ -880,6 +834,25 @@ app.get("/profile/:id", async (req, res) => {
       .json({ success: false, mesage: "Somthing went wrong" });
   }
 });
+app.get("/group/left-owned", checkAuth, async (req, res) => {
+  try {
+    const reqUser = await User.findOne({ fireBaseId: req.user.uid });
+    if (!reqUser) {
+      return res.status(404).json({ success: false, message: "User not found" });
+    }
+    const leftGroups = await contact.find({
+      contactType: "group",
+      owner: reqUser._id,
+      _id: { $nin: reqUser.contacts }
+    }).populate(groupPopulateConfig);
+
+    res.status(200).json({ success: true, data: leftGroups });
+  } catch (error) {
+    console.error("Error fetching left-owned groups:", error);
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
 app.get("/group/:id", async (req, res) => {
   try {
     const id = req.params.id;
@@ -969,7 +942,7 @@ app.post(
   upload.single("file"),
   FileUpload,
   async (req, res) => {
-    console.log("📋 req.body:", req.body);
+
 
     try {
       // ✅ Move ALL declarations AFTER middleware completes
@@ -1403,7 +1376,7 @@ app.post("/user/addContactById", checkAuth, upload.none(), async (req, res) => {
   try {
     const id = req.body.id;
     if (!id) {
-      res.status(404).json({ success: false, mesage: "Please provide id" });
+      return res.status(404).json({ success: false, mesage: "Please provide id" });
     }
     if (!mongoose.isValidObjectId(id)) {
       return res.status(404).json({ success: false, mesage: "No User found" });
@@ -1483,7 +1456,7 @@ app.post("/user/addContactById", checkAuth, upload.none(), async (req, res) => {
         curUser.contacts.push(findContact._id);
         await curUser.save();
         const upUser = await User.findById(curUser._id).populate(userPopulateConfig);
-        res
+        return res
           .status(200)
           .json({ success: true, user: upUser, contact: findContact });
       }
@@ -1551,7 +1524,7 @@ app.post("/user/addContactById", checkAuth, upload.none(), async (req, res) => {
   }
 });
 app.post("/user/addContact", checkAuth, upload.none(), async (req, res) => {
-  console.log(req.body, "addcontact");
+
 
   // Find user by phone
   const findUser = await user.findOne({ phone: req.body.phone });
@@ -1574,7 +1547,7 @@ app.post("/user/addContact", checkAuth, upload.none(), async (req, res) => {
     },
   });
   if (findContact != null) {
-    console.log(findContact);
+
 
     const userHaveContact = User.contacts.some(
       (contact) => contact._id.toString() === findContact._id.toString(),
@@ -1589,7 +1562,7 @@ app.post("/user/addContact", checkAuth, upload.none(), async (req, res) => {
       User.contacts.push(findContact._id);
       await User.save();
       const upUser = await user.findById(User._id).populate(userPopulateConfig);
-      res.status(200).json({ success: true, user: upUser });
+      return res.status(200).json({ success: true, user: upUser });
     }
   }
   const newContact = new contact({
@@ -1722,7 +1695,7 @@ app.post("/user/addGroup", checkAuth, upload.none(), async (req, res) => {
 
     return res.status(200).json({ success: true, group: upGroup });
     // User.find({ _id: { $in: membersWithId } }).then((users) => {
-    //   console.log("User", users); // Array of user documents matching the IDs
+    //    // Array of user documents matching the IDs
     // });
   } catch (error) {
     console.log(error);
@@ -2207,7 +2180,7 @@ app.post(
       // Extract firebaseIds from populated members (fast array map)
 
       const memberFirebaseIds = group.members.map((m) => m._id.fireBaseId); // Populated! Works
-      console.log(group.lastMessage);
+
 
       // Emit to online members only (no extra DB query)
       memberFirebaseIds.forEach((firebaseId) => {
@@ -2225,25 +2198,6 @@ app.post(
     }
   },
 );
-
-app.get("/group/left-owned", checkAuth, async (req, res) => {
-  try {
-    const reqUser = await User.findOne({ fireBaseId: req.user.uid });
-    if (!reqUser) {
-      return res.status(404).json({ success: false, message: "User not found" });
-    }
-    const leftGroups = await contact.find({
-      contactType: "group",
-      owner: reqUser._id,
-      _id: { $nin: reqUser.contacts }
-    }).populate(groupPopulateConfig);
-
-    res.status(200).json({ success: true, data: leftGroups });
-  } catch (error) {
-    console.error("Error fetching left-owned groups:", error);
-    res.status(500).json({ success: false, error: error.message });
-  }
-});
 
 app.post("/group/join-again", checkAuth, upload.none(), async (req, res) => {
   try {
@@ -2426,7 +2380,7 @@ app.post("/group/leaveGroup", checkAuth, upload.none(), async (req, res) => {
     // Extract firebaseIds from populated members (fast array map)
 
     const memberFirebaseIds = group.members.map((m) => m._id.fireBaseId); // Populated! Works
-    console.log(group.lastMessage);
+
 
     // Emit to online members only (no extra DB query)
     memberFirebaseIds.forEach((firebaseId) => {
@@ -2636,8 +2590,8 @@ app.post(
   isChangeAllowed,
   async (req, res) => {
     try {
-      console.log(req.body);
-      console.log(getFirstLastInitials("📢 ❤️"));
+
+
       const group = await contact.findById(req.body.groupId);
       if (!group) {
         return res.status(404).json({ message: "Group not found" });
@@ -2845,9 +2799,7 @@ app.post(
       const fieldData = group.permissions[actualFieldName];
       const haveId = fieldData.includes(userId);
 
-      console.log(
-        `Field: ${actualFieldName}, Has ID: ${haveId}, Value: ${value}`,
-      );
+
 
       if (value === "true") {
         if (!haveId) {
@@ -2860,7 +2812,7 @@ app.post(
       }
 
       await group.save();
-      console.log("Updated:", group.permissions[actualFieldName]);
+
       const upGroup = await contact.findById(group._id).populate([
         {
           path: "members._id",
@@ -2900,17 +2852,62 @@ app.post(
       const recievers = await User.find({
         _id: { $in: membersIds },
       });
-      console.log(recievers);
-      console.log(recievers.length);
+
+
 
       for (const receiver of recievers) {
         const receiverSocketId = onlineUsers.get(receiver.fireBaseId);
-        console.log(receiverSocketId);
+
         receiverSocketId;
 
         io.to(receiver.fireBaseId).emit("permissionUpdated", upGroup);
       }
       res.status(200).json({ success: true, data: upGroup });
+    } catch (error) {
+      console.error("Error:", error);
+      res.status(500).json({ success: false, error: error.message });
+    }
+  },
+);
+
+app.post(
+  "/group/toggle-approval",
+  checkAuth,
+  upload.none(),
+  async (req, res) => {
+    try {
+      const { groupId, requiresApproval } = req.body;
+      const contactItem = await contact.findById(groupId);
+      if (!contactItem) {
+        return res.status(404).json({ success: false, error: "Group not found" });
+      }
+      const isReqApproval = requiresApproval === "true" || requiresApproval === true;
+      const updated = await contact.findByIdAndUpdate(
+        groupId,
+        { $set: { requiresApproval: isReqApproval } },
+        { new: true }
+      ).populate([
+        {
+          path: "members._id",
+          select: "name lastName username profile fireBaseId phone lastSeen isOnline latestMessage unread",
+        },
+        {
+          path: "admins",
+          select: "name lastName username profile fireBaseId phone lastSeen isOnline",
+        },
+        {
+          path: "removedMembers",
+          select: "name lastName username profile fireBaseId phone lastSeen isOnline",
+        },
+      ]);
+
+      const membersIds = updated.members.map((member) => member._id?._id || member._id);
+      const recievers = await user.find({ _id: { $in: membersIds } });
+      for (const receiver of recievers) {
+        io.to(receiver.fireBaseId).emit("permissionUpdated", updated);
+      }
+
+      res.status(200).json({ success: true, data: updated });
     } catch (error) {
       console.error("Error:", error);
       res.status(500).json({ success: false, error: error.message });
@@ -2939,20 +2936,20 @@ app.post(
           .status(404)
           .json({ success: false, error: "Group not found" });
       }
-      console.log(fieldName, value);
-      console.log(fieldName == "sendMedia");
-      console.log(value === "true");
+
+
+
 
       if (fieldName == "sendMedia") {
         if (value === "true") {
-          console.log("endMedia", true);
+
 
           group.membersPermissions.sendMedia = true;
           group.membersPermissions.sendPhotos = true;
           group.membersPermissions.sendVideos = true;
           group.membersPermissions.sendFiles = true;
         } else {
-          console.log("endMedia", true);
+
           group.membersPermissions.sendMedia = false;
           group.membersPermissions.sendPhotos = false;
           group.membersPermissions.sendVideos = false;
@@ -2975,7 +2972,7 @@ app.post(
           const activeCount = mediaKeys.filter(
             (key) => group.membersPermissions[key],
           ).length;
-          console.log(activeCount);
+
           if (activeCount === 0) {
             group.membersPermissions.sendMedia = false;
           }
@@ -2984,7 +2981,7 @@ app.post(
         group.membersPermissions[fieldName] = value;
       }
       await group.save();
-      console.log("Updated:", fieldName);
+
       const upGroup = await contact.findById(group._id).populate([
         {
           path: "members._id",
@@ -3193,8 +3190,55 @@ app.get("/api/mappls-route", async (req, res) => {
   }
 });
 
+app.get("/api/mappls-search", async (req, res) => {
+  try {
+    const { query, token } = req.query;
+    if (!query || !token) {
+      return res.status(400).json({ error: "Missing required query parameters" });
+    }
+    const response = await fetch(`https://atlas.mappls.com/api/places/search/json?query=${encodeURIComponent(query)}&access_token=${token}`);
+    if (response.ok) {
+      const data = await response.json();
+      return res.json(data);
+    }
+    // Fallback search using OpenStreetMap Nominatim if needed
+    const nomRes = await fetch(`https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(query)}&limit=5`, {
+      headers: { "User-Agent": "LinklyApp/1.0" }
+    });
+    const nomData = await nomRes.json();
+    res.json({ suggestedLocations: nomData.map(item => ({ placeName: item.display_name.split(',')[0], placeAddress: item.display_name, latitude: parseFloat(item.lat), longitude: parseFloat(item.lon) })) });
+  } catch (err) {
+    console.error("Mappls Search Error:", err.message);
+    res.status(500).json({ error: "Search error" });
+  }
+});
+
+app.get("/api/mappls-revgeocode", async (req, res) => {
+  try {
+    const { lat, lng, token } = req.query;
+    if (!lat || !lng || !token) {
+      return res.status(400).json({ error: "Missing required query parameters" });
+    }
+    const response = await fetch(`https://apis.mappls.com/advancedmaps/v1/${token}/rev_geocode?lat=${lat}&lng=${lng}`);
+    if (response.ok) {
+      const data = await response.json();
+      if (data.results && data.results.length > 0) {
+        return res.json({ address: data.results[0].formatted_address || data.results[0].subLocality || data.results[0].locality });
+      }
+    }
+    // Fallback reverse geocode using Nominatim
+    const nomRes = await fetch(`https://nominatim.openstreetmap.org/reverse?format=json&lat=${lat}&lon=${lng}`, {
+      headers: { "User-Agent": "LinklyApp/1.0" }
+    });
+    const nomData = await nomRes.json();
+    res.json({ address: nomData.display_name || `Location (${parseFloat(lat).toFixed(4)}, ${parseFloat(lng).toFixed(4)})` });
+  } catch (err) {
+    console.error("Mappls RevGeocode Error:", err.message);
+    res.status(500).json({ error: "RevGeocode error" });
+  }
+});
+
 const PORT = process.env.PORT || 3000;
 server.listen(PORT, () => {
-  console.log(`app listening to ${PORT}`);
+
 });
-http.ClientRequest;

@@ -1,6 +1,7 @@
 const admin = require("firebase-admin");
 
 const checkAuth = async (req, res, next) => {
+
     const authHeader = req.headers.authorization;
 
     if (!authHeader || !authHeader.startsWith("Bearer ")) {

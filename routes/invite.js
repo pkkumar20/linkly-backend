@@ -51,7 +51,7 @@ router.post("/channel", checkAuth, async (req, res) => {
                 });
                 await notification.populate(notificationPopulateConfig);
                 const adminsIds = contact.admins.map(admin => admin._id || admin);
-                console.log(adminsIds);
+
 
                 await User.updateMany({ _id: { $in: adminsIds } }, {
                     $addToSet: { notifiaction: notification._id },
@@ -180,7 +180,7 @@ router.post("/group", checkAuth, async (req, res) => {
                 select: "name lastName username profile fireBaseId",
             });
             const latestChannel = await Contact
-                .findByIdAndUpdate(upChanel._id, {
+                .findByIdAndUpdate(upGroup._id, {
                     lastMessageTime: newMessage.time,
                     lastMessage: newMessage._id,
                 }, { new: true })
@@ -233,10 +233,10 @@ router.post("/approve", checkAuth, isAdmin, async (req, res) => {
             });
             const io = req.app.get("io");
             io.to(user.fireBaseId).emit("contactAdded", upGroup);
-            await Notification.findByIdAndUpdate(notifiactionId, {
+            const upNotification = await Notification.findByIdAndUpdate(notifiactionId, {
                 status: "approved",
-            });
-            io.to(reqUser.fireBaseId).emit("notificationUpdated", notification);
+            }, { new: true }).populate(notificationPopulateConfig);
+            io.to(reqUser.fireBaseId).emit("notificationUpdated", upNotification);
             io.to(reqUser.fireBaseId).emit("contactUpdated", upGroup);
             const newMessage = await Chat.create({
                 chatType: "label",
@@ -347,10 +347,10 @@ router.post("/decline", checkAuth, isAdmin, async (req, res) => {
         const io = req.app.get("io");
 
 
-        await Notification.findByIdAndUpdate(notifiactionId, {
+        const upNotification = await Notification.findByIdAndUpdate(notifiactionId, {
             status: "rejected",
-        });
-        io.to(reqUser.fireBaseId).emit("notificationUpdated", notification);
+        }, { new: true }).populate(notificationPopulateConfig);
+        io.to(reqUser.fireBaseId).emit("notificationUpdated", upNotification);
         return res.status(200).json({ message: "Declined successfully" });
     } catch (error) {
         console.log(error);
@@ -387,6 +387,52 @@ router.post("/remove", checkAuth, isAdmin, async (req, res) => {
     } catch (error) {
         console.log(error);
         return res.status(500).json({ message: "Internal server error" });
+    }
+});
+router.post("/change-approval", checkAuth, isAdmin, async (req, res) => {
+    try {
+        const { contactiId, value } = req.body;
+        if (typeof value !== 'boolean') {
+            return res.status(400).json({ success: false, message: "Invalid value" });
+        }
+
+
+        const reqUser = await User.findOne({ fireBaseId: req.user.uid });
+        const contact = await Contact.findById(contactiId);
+        if (!contact) {
+            return res.status(404).json({ message: "Contact not found" });
+        }
+        const io = req.app.get("io");
+        if (contact.contactType === "person") {
+            return res.status(200).json({ success: false, message: "Contact type is person" });
+        }
+
+        const updatedContact = await Contact.findByIdAndUpdate(contact._id, {
+            requiresApproval: value,
+        }, { new: true }).populate(channelPopulateConfig);
+        const members = updatedContact.members.filter(member => member._id !== reqUser._id || member._id._id !== reqUser._id);
+        if (updatedContact.contactType === "group") {
+            io.to(reqUser.fireBaseId).emit("groupUpdated", updatedContact);
+        }
+        if (updatedContact.contactType === "channel") {
+            io.to(reqUser.fireBaseId).emit("channelUpdated", updatedContact);
+        }
+
+
+        for (const member of members) {
+
+
+            if (updatedContact.contactType === "group") {
+                io.to(member._id.fireBaseId).emit("groupUpdated", updatedContact);
+            }
+            if (updatedContact.contactType === "channel") {
+                io.to(member._id.fireBaseId).emit("channelUpdated", updatedContact);
+            }
+        }
+        return res.status(200).json({ success: true, data: updatedContact });
+    } catch (error) {
+        console.log(error);
+        return res.status(500).json({ success: false, message: "Internal server error" });
     }
 });
 module.exports = router;

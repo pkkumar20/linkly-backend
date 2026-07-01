@@ -21,7 +21,7 @@ const uploadChatImages = require("../middlewares/CloudinaryChatImageUpload");
 const uploadChatDocument = require("../middlewares/CloudinaryChatDocumentUpload");
 const uploadChatVideo = require("../middlewares/CloudinaryChatVideoUpload");
 router.post("/block", checkAuth, upload.none(), async (req, res) => {
-    console.log(req.body);
+
 
     try {
         const reqUser = await User.findOne({ fireBaseId: req.user.uid });
@@ -182,7 +182,7 @@ router.post("/delete", checkAuth, upload.none(), async (req, res) => {
             io.to(reqUser.fireBaseId).emit("userUpdated", updatedUser);
         }
 
-        return res.status(200).json({ success: true, message: "Chat deleted successfully." });
+        return res.status(200).json({ success: true, message: "Chat deleted successfully.", contactId });
     } catch (error) {
         console.error("Error deleting chat:", error);
         return res.status(500).json({ message: "Failed to delete chat." });

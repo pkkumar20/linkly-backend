@@ -343,7 +343,7 @@ router.post('/add-member', checkAuth, upload.none(), async (req, res) => {
 router.post("/change-type", checkAuth, upload.none(), async (req, res) => {
     try {
         const { channelId, type } = req.body;
-        console.log(channelId, type)
+
         const channel = await Contact.findById(channelId);
         if (!channel) {
             return res.status(404).json({ message: "Channel not found" });
@@ -870,8 +870,8 @@ router.post(
     uploadChatImages,
     async (req, res) => {
         try {
-            console.log("image");
-            console.log(req.body);
+
+
 
 
             const { contactId, caption } = req.body;
@@ -923,8 +923,8 @@ router.post(
     async (req, res) => {
         try {
             const { contactId, caption } = req.body;
-            console.log("video");
-            console.log(req.body);
+
+
 
             const channel = await Contact.findById(contactId).populate(channelPopulateConfig);
             const reqUser = await User.findOne({ fireBaseId: req.user.uid });
@@ -976,8 +976,8 @@ router.post(
 
             const { contactId, caption } = req.body;
 
-            console.log("document");
-            console.log(req.body);
+
+
 
             const channel = await Contact.findById(contactId).populate(channelPopulateConfig);
             const reqUser = await User.findOne({ fireBaseId: req.user.uid });

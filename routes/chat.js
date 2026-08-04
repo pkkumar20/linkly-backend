@@ -6,6 +6,7 @@ const checkAuth = require("../middlewares/checkAuth");
 const User = require("../models/user");
 const Contact = require("../models/contact");
 const Chat = require("../models/chat");
+const DeletedMessage = require("../models/deletedMesages");
 const multer = require("multer");
 const upload = multer();
 const uploadChatDocument = require("../middlewares/CloudinaryChatDocumentUpload");
@@ -1058,6 +1059,7 @@ router.post("/delete", checkAuth, upload.none(), async (req, res) => {
         if (!messageToDelete) return res.status(404).json({ success: false, message: "Message not found" });
         const type = messageToDelete.chatType;
 
+        await DeletedMessage.create({ messageId: chatId, forContact: contactId });
         await Chat.findByIdAndDelete(chatId);
 
         const latestChat = await Chat.findOne({
@@ -1200,6 +1202,13 @@ router.post("/delete-multiple", checkAuth, upload.none(), async (req, res) => {
         const messagesToDelete = await Chat.find({ _id: { $in: validIds } });
         if (!messagesToDelete.length) return res.status(404).json({ success: false, message: "Messages not found" });
 
+        // Record deleted messages tombstones for offline sync
+        const deletedRecords = validIds.map(id => ({
+            messageId: id.toString(),
+            forContact: contactId
+        }));
+        await DeletedMessage.insertMany(deletedRecords);
+
         // Delete all messages from DB first
         await Chat.deleteMany({ _id: { $in: validIds } });
 
@@ -1310,7 +1319,8 @@ router.post(
                 const isLast = message[arrayName].length === 1;
 
                 if (isLast) {
-                    // 1. Delete the entire message
+                    // 1. Delete the entire message and record tombstone
+                    await DeletedMessage.create({ messageId: message._id.toString(), forContact: contactId });
                     await Chat.findByIdAndDelete(message._id);
                     const latestChat = await Chat.findOne({
                         forContact: contactId,
@@ -1612,6 +1622,7 @@ router.post(
             const memberUsers = await User.find({ _id: { $in: contactDoc.members } }).select("fireBaseId");
 
             if (isLast) {
+                await DeletedMessage.create({ messageId: message._id.toString(), forContact: contactId });
                 await Chat.findByIdAndDelete(message._id);
 
                 const latestChat = await Chat.findOne({
@@ -1693,5 +1704,43 @@ router.post(
 );
 
 
+
+
+// ── POST /chat/sync ──────────────────────────────────────────────────────────
+router.post("/sync", checkAuth, upload.none(), async (req, res) => {
+    try {
+        const { contactId, lastSyncTime } = req.body;
+        if (!contactId || !lastSyncTime) {
+            return res.status(400).json({ success: false, message: "Missing contactId or lastSyncTime" });
+        }
+
+        const lastSyncDate = new Date(lastSyncTime);
+
+        // 1. Fetch new or edited messages updated after lastSyncTime
+        const newOrUpdatedMessages = await Chat.find({
+            forContact: contactId,
+            updatedAt: { $gt: lastSyncDate },
+            isDeleted: { $ne: true }
+        }).populate(chatPopulateConfig);
+
+        // 2. Fetch IDs of messages deleted after lastSyncTime
+        const deletedLogs = await DeletedMessage.find({
+            forContact: contactId,
+            deletedAt: { $gt: lastSyncDate }
+        }).select("messageId");
+
+        const deletedMessageIds = deletedLogs.map(log => log.messageId);
+
+        res.status(200).json({
+            success: true,
+            newOrUpdatedMessages,
+            deletedMessageIds,
+            syncTimestamp: new Date().toISOString()
+        });
+    } catch (e) {
+        console.error("Chat sync error:", e);
+        res.status(500).json({ success: false, message: "Sync failed", error: e.message });
+    }
+});
 
 module.exports = router;

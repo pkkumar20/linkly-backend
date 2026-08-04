@@ -65,13 +65,14 @@ mongoose
   .connect(process.env.MONGO_URI)
   .then(() => console.log("mongodb connected"))
   .catch((err) => console.log(err));
-app.get("/", checkAuth, (req, res) => {
-
+app.get("/", async (req, res) => {
+  const user = await User.findById("6a2c0bc76c324bd98ab74e87");
   res.send({
     message: "Access granted ✅",
-    uid: req.user.uid,
-    email: req.user.email || "No email",
-    phone: req.user.phone_number || "No phone",
+    // uid: req.user.uid,
+    // email: req.user.email || "No email",
+    // phone: req.user.phone_number || "No phone",
+    data: user
   });
 });
 const io = new Server(server, {
@@ -3171,6 +3172,90 @@ app.post(
     }
   },
 );
+
+app.get("/api/mapbox-route", async (req, res) => {
+  try {
+    const { startLng, startLat, endLng, endLat, token } = req.query;
+    if (!startLng || !startLat || !endLng || !endLat) {
+      return res.status(400).json({ error: "Missing required query parameters" });
+    }
+    if (token) {
+      const response = await fetch(`https://api.mapbox.com/directions/v5/mapbox/driving/${startLng},${startLat};${endLng},${endLat}?geometries=geojson&alternatives=true&access_token=${token}`);
+      if (response.ok) {
+        const data = await response.json();
+        return res.json(data);
+      }
+    }
+    // Fallback OSRM public router
+    const osrmRes = await fetch(`https://router.project-osrm.org/route/v1/driving/${startLng},${startLat};${endLng},${endLat}?geometries=geojson&overview=full&alternatives=true`);
+    if (osrmRes.ok) {
+      const osrmData = await osrmRes.json();
+      return res.json(osrmData);
+    }
+    res.status(500).json({ error: "Could not fetch directions" });
+  } catch (err) {
+    console.error("Mapbox Route Proxy Error:", err.message);
+    res.status(500).json({ error: "Proxy error" });
+  }
+});
+
+app.get("/api/mapbox-search", async (req, res) => {
+  try {
+    const { query, token } = req.query;
+    if (!query) {
+      return res.status(400).json({ error: "Missing required query parameter" });
+    }
+    if (token) {
+      const response = await fetch(`https://api.mapbox.com/geocoding/v5/mapbox.places/${encodeURIComponent(query)}.json?access_token=${token}`);
+      if (response.ok) {
+        const data = await response.json();
+        const locations = (data.features || []).map(feat => ({
+          placeName: feat.text || feat.place_name,
+          placeAddress: feat.place_name,
+          longitude: feat.center ? feat.center[0] : null,
+          latitude: feat.center ? feat.center[1] : null
+        }));
+        return res.json({ suggestedLocations: locations });
+      }
+    }
+    // Fallback search using OpenStreetMap Nominatim
+    const nomRes = await fetch(`https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(query)}&limit=5`, {
+      headers: { "User-Agent": "LinklyApp/1.0" }
+    });
+    const nomData = await nomRes.json();
+    res.json({ suggestedLocations: nomData.map(item => ({ placeName: item.display_name.split(',')[0], placeAddress: item.display_name, latitude: parseFloat(item.lat), longitude: parseFloat(item.lon) })) });
+  } catch (err) {
+    console.error("Mapbox Search Error:", err.message);
+    res.status(500).json({ error: "Search error" });
+  }
+});
+
+app.get("/api/mapbox-revgeocode", async (req, res) => {
+  try {
+    const { lat, lng, token } = req.query;
+    if (!lat || !lng) {
+      return res.status(400).json({ error: "Missing required query parameters" });
+    }
+    if (token) {
+      const response = await fetch(`https://api.mapbox.com/geocoding/v5/mapbox.places/${lng},${lat}.json?access_token=${token}`);
+      if (response.ok) {
+        const data = await response.json();
+        if (data.features && data.features.length > 0) {
+          return res.json({ address: data.features[0].place_name });
+        }
+      }
+    }
+    // Fallback reverse geocode using Nominatim
+    const nomRes = await fetch(`https://nominatim.openstreetmap.org/reverse?format=json&lat=${lat}&lon=${lng}`, {
+      headers: { "User-Agent": "LinklyApp/1.0" }
+    });
+    const nomData = await nomRes.json();
+    res.json({ address: nomData.display_name || `Location (${parseFloat(lat).toFixed(4)}, ${parseFloat(lng).toFixed(4)})` });
+  } catch (err) {
+    console.error("Mapbox RevGeocode Error:", err.message);
+    res.status(500).json({ error: "RevGeocode error" });
+  }
+});
 
 app.get("/api/mappls-route", async (req, res) => {
   try {
